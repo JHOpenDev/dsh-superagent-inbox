@@ -136,9 +136,10 @@ export async function collectJob(ctx: Context, sessionId: string, job: { id: str
 /**
  * Release the worker's live subagents, for a bounded time. DSH delivers each one's end to the worker before the release
  * returns, which wakes it, so the worker's turn is cancelled after, keeping its inbox when `keepInbox`, and the stop ends
- * with that turn. Its Session still admits subagents.
+ * with that turn. Its Session still admits subagents. `onCancel` runs just before the worker's own turn is cancelled,
+ * so the caller can tell that cancellation apart from a person's stop.
  */
-export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false): Promise<void> {
+export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = false, onCancel?: (agent: Agent) => void): Promise<void> {
   const subagents = subagentsOf(ctx)
   if (!subagents) return
   // The catalog lists every subagent the Session had; one that ended has no agent.
@@ -146,7 +147,7 @@ export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = fals
   if (!live.length) return
   try { await until(subagents.drainChildren(agent, live), undefined, DRAIN_LIMIT_MS) }
   finally {
-    if (agent.status !== 'idle') cancelled.add(agent)
+    if (agent.status !== 'idle') { cancelled.add(agent); onCancel?.(agent) }
     agent.cancel({ kind: 'user' }, { keepInbox })
     await until(agent.whenIdle(), undefined, DRAIN_LIMIT_MS)
   }
@@ -154,12 +155,13 @@ export async function stopSubagents(ctx: Context, agent: Agent, keepInbox = fals
 
 /**
  * Stop what a worker runs in the background once its Assignment ends: kill its shell jobs and release its subagents (see
- * `stopSubagents`). A Session not loaded has no subagent at work. One failure stops nothing else.
+ * `stopSubagents`). A Session not loaded has no subagent at work. One failure stops nothing else. `onCancel` runs just
+ * before the worker's own turn is cancelled, so the caller can tell that cancellation apart from a person's stop.
  */
-export async function stopBackground(ctx: Context, sessionId: string, reason: string, keepInbox = false): Promise<void> {
+export async function stopBackground(ctx: Context, sessionId: string, reason: string, keepInbox = false, onCancel?: (agent: Agent) => void): Promise<void> {
   const failures: unknown[] = []
   await killJobs(ctx, sessionId, reason).catch((error: unknown) => { failures.push(error) })
   const agent = ctx.agents.get(sessionId as SessionId)
-  if (agent) await stopSubagents(ctx, agent, keepInbox).catch((error: unknown) => { failures.push(error) })
+  if (agent) await stopSubagents(ctx, agent, keepInbox, onCancel).catch((error: unknown) => { failures.push(error) })
   if (failures.length) throw new AggregateError(failures, `Stopping the background work of ${sessionId} failed`)
 }

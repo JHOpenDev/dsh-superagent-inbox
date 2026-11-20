@@ -28,6 +28,7 @@ import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
+import { waitForAdapters } from './llm-readiness.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
@@ -50,6 +51,8 @@ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
+/** How long startup waits for the configured models' provider adapters before resuming dispatch anyway. */
+const ADAPTERS_WAIT_MS = 60_000
 
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
@@ -208,8 +211,15 @@ export class Runtime extends Service implements SourceHost {
     this.sessions.install()
     this.executor.install()
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'dsh-superagent orchestrator', 'orchestrator')
+    // A report relay a person's stop made stale must not reach the main Session now and be announced again.
+    this.sessions.dropStaleRelays()
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
+    if (this.closing()) return
+    // Model provider adapters register asynchronously while their plugins load; resuming dispatch before they arrive
+    // fails the first worker turns and Evals with "no adapter registered", so wait for them, bounded, before dispatching.
+    const settings = this.store.settings()
+    await waitForAdapters(this.ctx, [settings.eval.model?.provider, settings.executor.model?.provider], ADAPTERS_WAIT_MS, this.lifetime)
     if (this.closing()) return
     this.executor.resume()
     this.passes.start()

@@ -106,7 +106,7 @@ export class Sessions {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
+    host.effects.handle('relay', ({ text }, requestId) => this.relayChecked(requestId, text), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
@@ -174,6 +174,33 @@ export class Sessions {
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
   relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
+  /** Delivers a steering relay to the main Session, dropping reports for tickets a person stopped since they were queued. */
+  private async relayChecked(requestId: string, text: string): Promise<void> {
+    if (this.staleReport(text)) return
+    return this.prompt(this.host.masterId, requestId, text, 'steer')
+  }
+  /**
+   * Whether `text` is a worker report or attention relay for a ticket a person stopped: the stop already told the person
+   * what they asked for, and delivering the stale report, such as after a restart, would announce the old failure again.
+   */
+  private staleReport(text: string): boolean {
+    try {
+      const value = JSON.parse(text) as { kind?: unknown; ticket?: { id?: unknown } }
+      if (value.kind !== 'worker_report' && value.kind !== 'worker_attention') return false
+      const id = typeof value.ticket?.id === 'string' ? value.ticket.id : undefined
+      return id !== undefined && this.host.store.tickets.get(id)?.ended?.by === 'human'
+    } catch { return false }
+  }
+  /** Drops report relays still waiting in the main Session's inbox for tickets a person stopped, so a restart does not announce them again. */
+  dropStaleRelays(): void {
+    const agent = this.ctx.agents.get(this.host.masterId as SessionId)
+    if (!agent) return
+    for (const message of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+      if ((message.source as { kind?: string }).kind !== 'dsh-superagent') continue
+      const text = message.content.map(block => block.type === 'text' ? block.text : '').join('')
+      if (this.staleReport(text)) agent.inbox.remove(message.id)
+    }
+  }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }
   /** Waits for currently runnable `notice` effects to settle and returns `'injected'` if notice `name` has reached the main Session or `'pending'` if it is still queued. */

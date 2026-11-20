@@ -93,6 +93,7 @@ Reviews without a body, such as approvals, also arrive as Triggers and can wake 
 
 - **Ready without a pull request:** a `ready` Report ends the Ticket as completed.
 - **Nothing to do:** an Executor that finds no work for a person to act on, such as a request that does not reproduce or is superseded, reports `dropped`. The Ticket ends without a message, unless a matched rule asks for one, and a person's later message on its Threads resumes it.
+- **Stopped from the Session:** a person who aborts the worker's turn from its Session view stops the whole Ticket, as the panel's stop does; a turn a person started by typing in the worker's Session, and one the Executor cancelled itself, end alone.
 ### Pull requests
 
 A Ticket follows the pull request it started from once its Executor reports it. It also follows each pull request opened from its branch once reported by the Executor or found by the GitHub Source. Reopened pull requests are followed again.
@@ -129,9 +130,16 @@ Its tools stay available, so a person can continue in the Session directly.
 
 A launch that failed is not tried again on its own.
 
+A launch never outruns the model: while the Executor model's provider has no adapter registered, such as early in a host start, the launch waits instead of failing the worker's first turn.
+
 A person's message, a later Report that is neither `blocked` nor `failed`, or a retry ends the hold.
 
 It is worked out from the stored Reports and Inputs, so a restart keeps it.
+### Stalls
+
+A running Assignment whose worker goes silent fails rather than looking busy forever: no Session activity at all for 15 minutes while its agent is idle or gone, or no progress for 30 minutes while its turn runs, such as a provider retry that never recovers or a hung call. A stalled worker's turn is cancelled when it has one, its Assignment reports `failed`, and the main Session hears of it, so the failure is announced instead of accumulating elapsed time.
+
+A worker that handed off — a `waiting`, `ready`, `blocked` or `failed` Report, or an open question — waits on a person, not on the watchdog, and so do retries after a passing failure, background work within its limit, and a delivery still queued.
 ### Retry
 
 Available while an open Ticket is in `person / delivery`, `person / blocked` or `person / failed`: a new Assignment, which starts its worker again and takes the Inputs that wait, is the remedy for each.
@@ -142,6 +150,10 @@ A retry ends the current Assignment and starts a new one in the same Executor Se
 
 The Executor model applies only when a Session is created; an existing Session keeps its model.
 ### Restart
+
+Startup waits, bounded, for the configured models' provider adapters before resuming dispatch, so the first turns after a restart do not fail with "no adapter registered".
+
+Reports and questions for a Ticket a person stopped are not announced again: a report relay still queued for the main Session, or waiting in its inbox, is dropped, and a Channel message still queued for such a Ticket is withdrawn.
 
 Running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
 

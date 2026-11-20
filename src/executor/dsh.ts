@@ -5,13 +5,14 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
-import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
+import type { AssessmentOutcome, Assignment, Engine, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
+import { adapterReady } from '../app/llm-readiness.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
@@ -34,6 +35,15 @@ const BACKGROUND_LIMIT_MS = 30 * 60_000
 const SHUTDOWN_STOP_MS = 10_000
 /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
 const SLOT_WAIT_MS = 5000
+/** How long a running Assignment's worker may show no Session activity at all before the Executor declares it stalled. */
+const STALL_SILENCE_MS = 15 * 60_000
+/** How long a running worker's turn may make no progress — provider retries or a hung call — before the Executor cancels and fails it. */
+const STALL_PROGRESS_MS = 30 * 60_000
+/** How often the Executor sweeps running Assignments for stalled workers. */
+const WATCHDOG_INTERVAL_MS = 60_000
+/** Session events that show a worker's turn is making progress rather than waiting on a provider retry or a hung call. */
+const PROGRESS_EVENTS = new Set(['turn/start', 'turn/end', 'step/start', 'step/end', 'user/message', 'developer/message',
+  'assistant/message', 'tool/call', 'tool/result'])
 /** True when an input comes from a person (a non-context human trigger or a direct text input such as a status request). */
 const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text'
 /**
@@ -59,12 +69,12 @@ const ticketWorktreeName = (name: string, id: string): string => `${WorktreeName
 export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
   readonly context: Context
-  /** Where the Executor reports what happened to Assignments and Inputs. */
+  /** Where the Executor reports what happened to Assignments and Inputs, and where a person stopping a worker's Session stops the ticket. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted'>
+    | 'assignmentInterrupted'> & Pick<Engine, 'stopTicket'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
-  readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+  readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'pending'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
   readonly machine: Pick<Machine, 'stateDir'>
@@ -224,6 +234,18 @@ export class DshExecutor implements Executor {
   private readonly personal = new Map<string, string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  /** When a worker's Session last produced any event, by ticket; feeds the stall watchdog. */
+  private readonly activity = new Map<string, number>()
+  /** When a worker's Session last produced a progress event (anything but a provider retry), by ticket. */
+  private readonly progress = new Map<string, number>()
+  /** Cancels the Executor itself requested, per worker Session, so those aborted turns are not read as a person's stop. */
+  private readonly selfCancel = new Map<string, number>()
+  /** Tickets whose worker's current turn a person's own Session message started; a stop there ends no ticket. */
+  private readonly personalTurn = new Set<string>()
+  /** When `install` ran: the activity floor for Assignments that outlived a host restart. */
+  private installedAt = 0
+  /** The stall watchdog's interval timer, which dispose clears. */
+  private watchdog: ReturnType<typeof setInterval> | undefined
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
@@ -271,6 +293,10 @@ export class DshExecutor implements Executor {
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && latestAssignment(ticket)
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
+    // A launch that outruns its model provider's adapter registration fails the worker's first turn with "no adapter
+    // registered"; hold the launch instead so the turn starts once the adapter is there.
+    const provider = this.host.store.settings().executor.model?.provider
+    if (!adapterReady(this.host.context, provider)) throw new Later(`No model adapter is registered for provider ${provider ?? 'the default model'} yet`)
     this.slots.reserve(ticketId, 'launch')
     try { await this.launch(ticket, assignment); this.transient.delete(`launch:${assignmentId}`) }
     catch (error) {
@@ -362,15 +388,15 @@ export class DshExecutor implements Executor {
     const sessionId = workerSessionId(ticket.id)
     this.host.store.afterCommit(() => {
       this.settling.get(ticket.id)?.abort()
-      if (!ownTurn) this.host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
+      if (!ownTurn) this.cancelWorkerTurn(this.host.context.agents.get(sessionId as SessionId), false)
       // Its shell jobs and subagents stop with it, also those of a worker that ends its own turn.
       this.stopWork(ticket.id, reason)
       this.left.get(ticket.id)?.collect.abort(); this.left.delete(ticket.id); this.personal.delete(ticket.id)
     })
   }
-  /** Stop what a ticket's worker runs in the background (see `stopBackground`). */
+  /** Stop what a ticket's worker runs in the background (see `stopBackground`), marking the turn it cancels as the Executor's own. */
   private stopWork(ticketId: string, reason: string, keepInbox = false): void {
-    this.track(ticketId, stopBackground(this.host.context, workerSessionId(ticketId), reason, keepInbox))
+    this.track(ticketId, stopBackground(this.host.context, workerSessionId(ticketId), reason, keepInbox, agent => this.markCancel(agent.id)))
   }
   /** A stop of a ticket's background work, which a launch or a delivery of the ticket waits for while it runs. */
   private track(ticketId: string, stop: Promise<void>): void {
@@ -395,7 +421,7 @@ export class DshExecutor implements Executor {
       await Promise.allSettled(agents.map(agent => stopBackground(this.host.context, agent.id, 'dsh-superagent stopped', true)))
       for (const { collect } of this.left.values()) collect.abort()
       const running = agents.filter(agent => agent.status !== 'idle')
-      for (const agent of running) agent.cancel({ kind: 'user' }, { keepInbox: true })
+      for (const agent of running) this.cancelWorkerTurn(agent, true)
       await Promise.allSettled(running.map(agent => agent.whenIdle()))
     }
     await until(stop(), undefined, SHUTDOWN_STOP_MS)
@@ -473,9 +499,10 @@ export class DshExecutor implements Executor {
     const ticketId = ticketOfSession(agent.id)
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
-  /** Subscribes to host `agent/status`, `agent/inbox/claimed`, `session/event` and `agent/error` events for worker sessions. Call once at startup. */
+  /** Subscribes to host `agent/status`, `agent/inbox/claimed`, `session/event` and `agent/error` events for worker sessions, and starts the stall watchdog. Call once at startup. */
   install(): void {
     const ctx = this.host.context
+    this.installedAt = Date.now()
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
       // A turn that starts ends the look at its worker's background work; the turn's own idle looks afresh.
       if (status === 'running') { this.settling.get(ticketOfSession(agent.id) ?? '')?.abort(); return }
@@ -488,13 +515,19 @@ export class DshExecutor implements Executor {
     // A person's message typed into a worker's Session, which the ticket does not record.
     this.disposers.push(ctx.on('agent/inbox/claimed', ({ agent, message }) => {
       const ticketId = ticketOfSession(agent.id)
-      if (ticketId !== undefined && message.source.kind === 'user') this.personal.set(ticketId, now())
+      if (ticketId !== undefined && message.source.kind === 'user') { this.personal.set(ticketId, now()); this.personalTurn.add(ticketId) }
     }))
-    // The Inputs a message of dsh-superagent's carries, which its worker reads once the Session took the message into its
-    // history: a step that claimed it may be cancelled or fail before, which drops it.
     this.disposers.push(ctx.on('session/event', (session, event) => {
       const ticketId = ticketOfSession(session.id)
-      if (event.type !== 'user/message' || ticketId === undefined || event.data.source.kind !== 'dsh-superagent' || this.host.closing()) return
+      if (ticketId === undefined) return
+      // Every event feeds the stall watchdog; a turn aborted by a person stops the ticket.
+      const at = Date.now()
+      this.activity.set(ticketId, at)
+      if (PROGRESS_EVENTS.has(event.type)) this.progress.set(ticketId, at)
+      if (event.type === 'turn/end') this.turnAborted(ticketId, event)
+      // The Inputs a message of dsh-superagent's carries, which its worker reads once the Session took the message into its
+      // history: a step that claimed it may be cancelled or fail before, which drops it.
+      if (event.type !== 'user/message' || event.data.source.kind !== 'dsh-superagent' || this.host.closing()) return
       const message = event.data
       void this.background(Promise.resolve().then(() => {
         const read = this.host.store.tickets.get(ticketId)?.inputs.filter(input => input.kind === 'trigger' && !input.readAt
@@ -509,12 +542,17 @@ export class DshExecutor implements Executor {
       if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
       void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
     }))
+    this.watchdog = setInterval(() => {
+      try { this.sweep() } catch (error) { this.host.health.set({ state: 'error', detail: String(error), at: now() }) }
+    }, WATCHDOG_INTERVAL_MS)
+    this.watchdog.unref?.()
   }
-  /** Unsubscribes from host agent events and clears any pending transient-retry timers. */
+  /** Unsubscribes from host agent events and clears any pending transient-retry timers and the stall watchdog. */
   dispose(): void {
     for (const dispose of this.disposers.splice(0)) dispose()
     for (const timer of this.timers) clearTimeout(timer)
     this.timers.clear()
+    if (this.watchdog !== undefined) { clearInterval(this.watchdog); this.watchdog = undefined }
   }
   /**
    * Reconciles running and pending assignments across open tickets after a host restart: notifies Engine of interrupted
@@ -528,7 +566,7 @@ export class DshExecutor implements Executor {
       if (running) {
         // A restart within this process left DSH's Sessions, jobs and subagents running: they stop first. The inbox keeps an
         // Input that was handed over but not yet taken.
-        this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
+        this.cancelWorkerTurn(this.host.context.agents.get(workerSessionId(ticket.id) as SessionId), true)
         this.stopWork(ticket.id, 'dsh-superagent restarted', true)
         this.host.engine.assignmentInterrupted(ticket.id, running.id)
       }
@@ -580,13 +618,74 @@ export class DshExecutor implements Executor {
     timer.unref?.()
     this.timers.add(timer)
   }
+  /** Marks the upcoming aborted turn end of a worker's Session as requested by the Executor itself, not by a person. */
+  private markCancel(sessionId: string): void {
+    this.selfCancel.set(sessionId, (this.selfCancel.get(sessionId) ?? 0) + 1)
+  }
+  /** Cancels `agent`'s turn on the Executor's own behalf, marked so its aborted end is not read as a person's stop. */
+  private cancelWorkerTurn(agent: Agent | undefined, keepInbox: boolean): void {
+    if (!agent || agent.status === 'idle') return
+    this.markCancel(agent.id)
+    agent.cancel({ kind: 'user' }, { keepInbox })
+  }
+  /**
+   * A worker's turn aborted by a person (the Session view's stop) stops its ticket, withdrawing its Mandate as the
+   * panel's stop does. Turns the Executor cancelled itself, and turns a person started by typing in the worker's
+   * Session, end normally.
+   */
+  private turnAborted(ticketId: string, event: { data: unknown }): void {
+    const reason = (event.data as { reason?: { kind?: string; reason?: { kind?: string } } }).reason
+    if (reason?.kind !== 'aborted' || reason.reason?.kind !== 'user') return
+    const sessionId = workerSessionId(ticketId)
+    const own = this.selfCancel.get(sessionId) ?? 0
+    if (own > 1) this.selfCancel.set(sessionId, own - 1); else this.selfCancel.delete(sessionId)
+    if (own || this.personalTurn.delete(ticketId) || this.host.closing()) return
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket) || !runningAssignment(ticket)) return
+    this.host.engine.stopTicket(ticketId, 'Stopped from the worker Session')
+  }
+  /**
+   * Fails the Assignment of a ticket whose worker stalled: no Session activity at all for `STALL_SILENCE_MS` while its
+   * agent is idle or gone, or no progress for `STALL_PROGRESS_MS` while its turn runs (provider retries or a hung call).
+   * A worker that handed off, waits on a person, has a turn retry pending, or has a delivery queued is left alone.
+   */
+  private sweep(): void {
+    if (this.host.closing()) return
+    const nowMs = Date.now()
+    for (const ticket of this.host.store.tickets.open()) {
+      const assignment = runningAssignment(ticket)
+      if (!assignment || this.resuming.has(assignment.id) || this.settling.has(ticket.id)) continue
+      const report = assignment.report
+      if (ticket.attention || report && report.state !== 'progress') continue
+      const floor = Math.max(Date.parse(assignment.startedAt ?? assignment.createdAt) || 0, this.installedAt)
+      const agent = this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)
+      if (!agent || agent.status === 'idle') {
+        if (nowMs - Math.max(floor, this.activity.get(ticket.id) ?? 0) < STALL_SILENCE_MS) continue
+        if (this.host.effects.pending('delivery', ticket.id)) continue
+        const minutes = STALL_SILENCE_MS / 60_000
+        void this.background(Promise.resolve().then(() => this.stalled(ticket.id, assignment.id,
+          `The worker showed no Session activity for over ${minutes} minutes and was declared stalled. Retry the ticket to start a new assignment.`)))
+      } else if (nowMs - Math.max(floor, this.progress.get(ticket.id) ?? 0) >= STALL_PROGRESS_MS) {
+        const minutes = STALL_PROGRESS_MS / 60_000
+        void this.background(Promise.resolve().then(() => this.stalled(ticket.id, assignment.id,
+          `The worker's turn made no progress for over ${minutes} minutes (provider retries or a hung call); its turn was cancelled. Retry the ticket to start a new assignment.`, true)))
+      }
+    }
+  }
+  /** Fails a stalled Assignment, cancelling its worker's turn first when `cancel`; re-checks the ticket still runs it. */
+  private stalled(ticketId: string, assignmentId: string, summary: string, cancel = false): void {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) return
+    if (cancel) this.cancelWorkerTurn(this.host.context.agents.get(workerSessionId(ticketId) as SessionId), true)
+    this.failed(ticketId, summary)
+  }
   /**
    * A worker that handed off to a person frees its slot: its subagents stop, and its shell jobs, such as a server for the
    * person, are left to the person until the Assignment ends. They hold no slot and run past any limit; their ends are
    * collected, so none wakes the worker outside a slot, and the worker reads of each at its next turn.
    */
   private handOff(ticketId: string, agent: Agent): void {
-    this.track(ticketId, stopSubagents(this.host.context, agent, true))
+    this.track(ticketId, stopSubagents(this.host.context, agent, true, cancelledAgent => this.markCancel(cancelledAgent.id)))
     const left = this.left.get(ticketId) ?? { jobs: new Set<string>(), collect: new AbortController() }
     this.left.set(ticketId, left)
     for (const job of runningJobs(this.host.context, agent.id, left.jobs)) {
