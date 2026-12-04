@@ -1,5 +1,7 @@
 # dsh-superagent-inbox
 
+**中文** | [English](README.en.md)
+
 > 让 [DeepSeek Harness](https://www.deepseek.com/en/harness/) 上的 [dsh-superagent](https://github.com/deepseek-ai/dsh-superagent-prototype) **零外部依赖**跑起来：一个基于本地文件收件箱的 Source 插件。投放一条 JSON 消息，Super-agent 评估、建单、派出 Worker、把结果写回你的文件夹。
 
 本项目是 dsh-superagent（DeepSeek Harness 团队的 Super-agent 研究原型）的**扩展发行版**：在官方 bundle 之上新增了 `inbox` Source 插件（`./inbox-watch`），其余代码保持上游原样，MIT 许可，出处见文末。
