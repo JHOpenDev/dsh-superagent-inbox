@@ -4,7 +4,7 @@
 
 > 让 [DeepSeek Harness](https://www.deepseek.com/en/harness/) 上的 [dsh-superagent](https://github.com/deepseek-ai/dsh-superagent-prototype) **零外部依赖**跑起来：一个基于本地文件收件箱的 Source 插件。投放一条 JSON 消息，Super-agent 评估、建单、派出 Worker、把结果写回你的文件夹。
 
-本项目是 dsh-superagent（DeepSeek Harness 团队的 Super-agent 研究原型）的**扩展发行版**：在官方 bundle 之上新增了 `inbox` Source 插件（`./inbox-watch`），其余代码保持上游原样，MIT 许可，出处见文末。
+本项目是 dsh-superagent（DeepSeek Harness 团队的 Super-agent 研究原型）的**扩展发行版**：在官方 bundle 之上新增了 `inbox` Source 插件（`./inbox-watch`）与企微智能机器人 Source（`./wecom-watch`），其余代码保持上游原样，MIT 许可，出处见文末。
 
 ---
 
@@ -132,14 +132,33 @@ cat $ROOT/ops/out/*.json
 纯闲聊被两级过滤安静丢弃（面板可见 filtered 审计）。
 
 **版本要求（重要）**：bundle 依赖的 `@deepseek-ai/dsh-*` 工具包必须与运行时 DSH 版本一致——
-加载器会禁用版本不匹配的预设插件行（症状：Worker 会话没有 bash/fs/gh 工具）。本仓库全部锁定
-`0.2.1-rc.3` 并把它们放进 `dependencies`；使用其他 DSH 版本时请同步调整。
+加载器会禁用版本不匹配的预设插件行（症状：Worker 会话没有 bash/fs/gh 工具，面板可能报 modelCatalog 缺方法）。
+本仓库当前锁定 `0.2.2-rc.1`；搭配更早的 DSH 运行时（如 0.2.1-rc.3）时请升级运行时或同步降依赖。
 
-## 6. ZCode 适配器（adapters/zcode-plugin）
+## 6. 企微入口（企业微信智能机器人 Source）
+
+`./wecom-watch`：把企业微信智能机器人（API 模式 · WebSocket 长连接）作为事件来源——私聊、群里 @ 机器人直接进入 Trigger → Eval → Ticket → Worker，回复经 `aibot_send_msg` 推回原会话。无需公网域名/IP。
+
+**开通步骤**
+
+1. 企业微信管理后台创建智能机器人，选择 **API 模式**，**可用范围设为「多人使用」**（单人可用的机器人不推送群聊回调），记录 **Bot ID** 与 **Secret**
+2. 启用插件：patch 里 `dsh-superagent-wecom` 改为 `disabled: false`，重启 Harness
+3. 面板 **Sources → 企微机器人** 填 Bot ID / Secret（改动 10 秒内热生效，无需重启）；**评估 → 企微机器人 → 能发起工作的发送者** 加入企微 userid 白名单
+4. 把机器人拉进群或直接私聊，第一句消息即可在面板触发页看到会话
+
+**行为约定**
+
+- 同一会话 30 分钟内的连续消息归入同一话题（同一工单），追问直达 Worker；发 `/新需求` 开新需求
+- 需求判型与信息清单遵循 `skills/dsh-superagent-wecom/SKILL.md`：判型 → 清单追问 → 【需求小结】→ **业务明确确认后才派工**；相似请求先复述上次结论确认，不默认复用
+- 被忽略的请求会把评估理由回推到会话（监视窗口 150 秒，覆盖 LLM 评估时限）；「你能做什么」秒回能力清单
+- 图片/文件消息自动提取链接进入对话，图片可下载为模型可见附件（模型需支持视觉）；`doc.weixin.qq.com` 等企微文档链接由 Worker 经官方 `@wecom/cli` 读取内容，飞书链接走 lark-cli
+- 回复为企微 Markdown（编号逐行、重点加粗，末行「工单编号 <id>」）；飞书通道的 100 词上限不适用
+
+## 7. ZCode 适配器（adapters/zcode-plugin）
 
 同一套架构思想在 ZCode 上的移植（技能 + 斜杠命令实现：Router=主会话、Worker=后台子代理、订阅直通=SendMessage、Watchdog=巡检命令）。它不依赖本 bundle，安装方法见 [adapters/zcode-plugin/README.md](adapters/zcode-plugin/README.md)。两个实现的领域术语保持一致（Trigger/Thread/Ticket/Mandate/Watchdog），可作为"harness 无关的 Super-agent 架构"的对照样本。
 
-## 7. 出处与致谢
+## 8. 出处与致谢
 
 - 架构与领域模型来自 DeepSeek Harness 团队的文章与实践：**《Super-agent 设计探索：迈向更自主的 Agent 系统》**（微信公众号「DeepSeek Harness 团队」，2026-10-31）与官方原型 [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（MIT）。本仓库绝大部分代码属于他们——本项目的增量是 `src/sources/inbox.ts`、`tests/inbox.spec.ts`、bundle 接线与这份文档。
 - 遵循原型的哲学：**尽可能少占用人的注意力，尽可能多地交付价值。** inbox Source 默认只接收配置过的对话、只让白名单里的人发起工作、只在需要人行动或结果可交付时写 `out/`。
