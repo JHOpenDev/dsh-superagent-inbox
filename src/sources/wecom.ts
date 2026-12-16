@@ -5,8 +5,13 @@
  * agent may answer minutes later without holding the callback open. The protocol follows the `wecom-aibot-ws`
  * reference client: JSON frames, a `req_id` header per request, and an application-level `ping` keepalive.
  */
+import { mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises'
+import { dirname, extname, join, basename } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
+import type {} from '@deepseek-ai/dsh-llm'
 import WebSocket from 'ws'
 import { z } from 'zod'
 import { key, threadKey, type OutboundMessage, type ScopeResult, type Trigger } from '../core/index.ts'
@@ -20,6 +25,10 @@ export const SOURCE = 'wecom'
 const PAGE_SIZE = 50
 /** The WebSocket endpoint of the WeCom intelligent-bot long connection; overridable for tests. */
 const WECOM_WS_URL = 'wss://openws.work.weixin.qq.com'
+/** Heartbeats without one inbound frame, on a connection 企微 has answered before, that mark it half-open. */
+const SILENT_HEARTBEATS = 1.5
+/** How long the opening handshake may take; a gateway that accepts the connection and never answers fails after it. */
+const HANDSHAKE_MS = 15_000
 
 /** Per-thread message history, per-chat active topic, and the ids of replies already pushed. */
 const KV_THREAD = family<(ContextMessage & { root: string })[], [thread: string]>('wecom-thread:')
@@ -69,6 +78,8 @@ interface WecomSocket {
   readonly readyState: number
   send(data: string): unknown
   close(): unknown
+  /** Drops the socket at once, without the close handshake a half-open connection never completes. */
+  terminate?(): unknown
   onopen: (() => void) | null
   onclose: (() => void) | null
   onmessage: ((event: { data: unknown }) => void) | null
@@ -80,7 +91,8 @@ interface WecomSocket {
  * `Connection` and `Upgrade` header names are capitalized, and answers Node's built-in WebSocket, which sends them in
  * lower case, with a plain 404.
  */
-const openSocket = (url?: string): WecomSocket => new WebSocket(url ?? WECOM_WS_URL) as unknown as WecomSocket
+const openSocket = (url: string | undefined, timeoutMs: number): WecomSocket =>
+  new WebSocket(url ?? WECOM_WS_URL, { handshakeTimeout: timeoutMs }) as unknown as WecomSocket
 
 /** Valid timestamp in ISO form, or `fallback` when `value` does not parse. */
 function time(value: unknown, fallback: string): string {
@@ -102,8 +114,14 @@ export function normalizeCallback(frame: Frame, now = new Date().toISOString()):
   const chatType = String(body.chattype ?? 'single') === 'group' ? 'group' as const : 'single' as const
   const chatId = String(body.chatid ?? '').trim() || userId
   if (!chatId) return undefined
-  const text = String((body.text as Record<string, unknown> | undefined)?.content ?? body.content ?? '').trim()
-  return { reqId, chatId, userId, chatType, msgType: String(body.msgtype ?? 'text'), text,
+  let text = String((body.text as Record<string, unknown> | undefined)?.content ?? body.content ?? '').trim()
+  const msgType = String(body.msgtype ?? 'text')
+  // 图片/文件回调把媒体链接转成带标记的文本行, 让需求里的截图和文档以链接形式进入对话; 链接由 threadContext 的图片读取下载为附件。
+  const media = body.image as Record<string, unknown> | undefined
+  const file = body.file as Record<string, unknown> | undefined
+  const link = String(media?.url ?? media?.url_path ?? file?.url ?? '').trim()
+  if (!text && link) text = `[${msgType === 'image' ? '图片' : '文件'}] ${link}`
+  return { reqId, chatId, userId, chatType, msgType, text,
     msgId: String(body.msgid ?? body.msg_id ?? reqId), at: time(body.timestamp ?? body.create_time ?? body.at, now) }
 }
 
@@ -114,25 +132,28 @@ const request = (cmd: string, body: Record<string, unknown>): Frame =>
 /**
  * The persistent WebSocket long connection: subscribes with the Bot ID + Secret, hands callbacks to `onMessage`
  * (whose string return becomes the callback's one-shot stream reply), and pushes replies with `aibot_send_msg`.
- * Reconnects with a capped backoff and keeps the connection alive with application-level pings.
+ * Reconnects with a capped backoff, and keeps the connection alive with application-level pings whose answers, or the
+ * lack of them, tell a living connection from one that went silent.
  */
 export class WecomConnection {
   private socket?: WecomSocket
   private readonly pending = new Map<string, { resolve: (frame: Frame) => void; timer: NodeJS.Timeout }>()
+  /** Aborted by `stop()`, so a reconnect waiting out its backoff gives up at once. */
+  private readonly halting = new AbortController()
   private backoff = 2
   private stopped = false
   private keepalive?: NodeJS.Timeout
   /** True once auth succeeded and until the socket closes. */
   connected = false
 
-  constructor(private readonly options: { botId: string; secret: string; heartbeatSeconds: number; url?: string; factory?: () => WecomSocket },
+  constructor(private readonly options: { botId: string; secret: string; heartbeatSeconds: number; url?: string; handshakeMs?: number; factory?: () => WecomSocket },
     private readonly onMessage: (message: WecomMessage) => Promise<string | void>,
     private readonly onState: (state: 'ready' | 'error', detail: string) => void) {}
 
   /** Runs the connect → subscribe → serve → reconnect loop until `stop()`. */
   async run(): Promise<void> {
     while (!this.stopped) {
-      const socket = this.options.factory?.() ?? openSocket(this.options.url)
+      const socket = this.options.factory?.() ?? openSocket(this.options.url, this.options.handshakeMs ?? HANDSHAKE_MS)
       this.socket = socket
       try {
         await this.serve(socket)
@@ -142,15 +163,25 @@ export class WecomConnection {
       this.connected = false
       clearInterval(this.keepalive)
       if (this.stopped) return
-      await delay(this.backoff * 1000).catch(() => {})
+      await delay(this.backoff * 1000, undefined, { signal: this.halting.signal }).catch(() => {})
       this.backoff = Math.min(30, this.backoff * 1.8)
     }
   }
 
   /** Opens the socket, subscribes, then serves frames until the socket closes. */
   private async serve(socket: WecomSocket): Promise<void> {
+    let lastInbound = Date.now()
+    // How many of our pings 企微 has answered on this socket; only once it has does silence below mean a dead connection.
+    let answered = 0
     // Frames are dispatched from the start: the subscribe ack itself arrives through the same path.
-    socket.onmessage = event => { try { this.dispatch(socket, typeof event.data === 'string' ? JSON.parse(event.data) as Frame : undefined) } catch { /* one bad frame is not fatal */ } }
+    socket.onmessage = event => {
+      lastInbound = Date.now()
+      try {
+        const frame = typeof event.data === 'string' ? JSON.parse(event.data) as Frame : undefined
+        if (frame?.cmd === 'pong' || String(frame?.headers?.req_id ?? '').startsWith('ping_')) answered += 1
+        this.dispatch(socket, frame)
+      } catch { /* one bad frame is not fatal */ }
+    }
     // `ws` reports a failed handshake as an error and then a close: the error says why, and without a listener it would be thrown.
     let failure = 'closed before open'
     socket.onerror = error => { failure = error instanceof Error ? error.message : String(error) }
@@ -165,9 +196,19 @@ export class WecomConnection {
     this.connected = true
     this.backoff = 2
     this.onState('ready', '')
-    this.keepalive = setInterval(() => { try { socket.send(JSON.stringify(request('ping', {}))) } catch { /* a failed ping tears the socket down below */ } },
-      this.options.heartbeatSeconds * 1000)
+    this.keepalive = setInterval(() => {
+      try { socket.send(JSON.stringify(request('ping', {}))) }
+      catch { this.drop(socket) /* a refused ping means a dead socket: drop it so the loop connects again */ }
+      // A write succeeds on a half-open connection too, so it is an unanswered ping, not a failed one, that tells:
+      // after sleep or a network change nothing inbound arrives, and nothing will ever close the socket by itself.
+      if (answered && Date.now() - lastInbound > SILENT_HEARTBEATS * this.options.heartbeatSeconds * 1000) this.drop(socket)
+    }, this.options.heartbeatSeconds * 1000)
     await new Promise<void>(resolve => { socket.onclose = () => resolve() })
+  }
+
+  /** Drops a socket that cannot serve: terminated outright, since a half-open connection never completes a close. */
+  private drop(socket: WecomSocket): void {
+    try { if (socket.terminate) socket.terminate(); else socket.close() } catch { /* already closed */ }
   }
 
   /** Sends one request and resolves with the first ack frame naming its `req_id`, or undefined after `ms`. */
@@ -207,8 +248,10 @@ export class WecomConnection {
 
   stop(): void {
     this.stopped = true
+    this.halting.abort()
     clearInterval(this.keepalive)
-    for (const { timer } of this.pending.values()) clearTimeout(timer)
+    // Settle every in-flight ask so `serve` and `send` callers return instead of awaiting a closed socket forever.
+    for (const { resolve, timer } of this.pending.values()) { clearTimeout(timer); resolve({ errcode: -1 }) }
     this.pending.clear()
     try { this.socket?.close() } catch { /* already closing */ }
   }
@@ -273,6 +316,32 @@ export const wecomThreadContext = {
     return { messages: page.map(({ root: _root, ...item }) => item),
       ...(offset + PAGE_SIZE < messages.length ? { next: String(offset + PAGE_SIZE) } : {}), body: { messages: page } }
   },
+  /** 图片以链接形式写在消息文本里: 只认本会话消息文本中的 http(s) 图片链接, 不接受任意远程地址。 */
+  images: (text: string): string[] => [...new Set(text.match(/https?:\/\/\S+?\.(?:png|jpe?g|webp|gif)(?:\?\S*)?/gi) ?? [])],
+  /** 下载消息文本中的图片链接为模型可见附件; 附件服务与模型视觉支持在评估时校验, 与 feishu-image 同构。 */
+  async image(agent: Agent, _commands: Commands, _trigger: Trigger, message: { id: string; text: string }, key: string, stateDir: string,
+    signal: AbortSignal): Promise<ImageAttachmentRef> {
+    if (!wecomThreadContext.images(message.text).includes(key)) throw new Error('Choose an image URL from this source message')
+    const attachments = agent.ctx.get('attachments')
+    if (!attachments) throw new Error('Image reading is unavailable: no attachment service is mounted')
+    const route = agent.session.requestHeader()?.config
+    const provider = route?.provider ?? agent.options.provider
+    const model = route?.model ?? agent.options.model
+    const llm = agent.ctx.get('llm')
+    if (!llm || !provider || !model) throw new Error('Image reading is unavailable: the current model route is unresolved')
+    const info = await llm.resolveModelInfo(provider, model, signal)
+    if (!info.inputModalities?.includes('image')) throw new Error(`Model ${model} does not support image input; the image has not been inspected`)
+    signal.throwIfAborted()
+    const response = await fetch(key, { signal })
+    if (!response.ok) throw new Error(`Image download failed: HTTP ${response.status}`)
+    const mediaTypes: Record<string, ImageMediaType> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
+    const mediaType = mediaTypes[extname(new URL(key).pathname).toLowerCase()]
+    if (!mediaType) throw new Error('The linked resource is not a supported PNG/JPEG/WebP/GIF image')
+    const data = new Uint8Array(await response.arrayBuffer())
+    if (data.byteLength > Math.min(attachments.imageLimits.maxImageBytes, attachments.imageLimits.maxMessageImageBytes)) throw new Error('The image exceeds the deployment byte limit')
+    signal.throwIfAborted()
+    return attachments.saveImage({ data, mediaType, name: `wecom-${message.id}${extname(new URL(key).pathname) || '.png'}` })
+  },
 }
 
 /** The KV reader the thread context uses; the plugin entry points it at the Source context (tests swap in their own). */
@@ -306,8 +375,8 @@ export function noticeText(reasons?: { code: string; values?: Record<string, str
 /** One evaluated decision, narrowed to what the notice needs. */
 interface NoticeDecision { id: string; kind: string; triggerIds?: string[]; reason?: { code: string; values?: Record<string, string> }[] }
 
-const NOTICE_ATTEMPTS = 6
-const NOTICE_DELAY_MS = 5000
+const NOTICE_ATTEMPTS = 15
+const NOTICE_DELAY_MS = 10_000
 
 /**
  * Watches one received trigger's eval and, when it ends ignored, tells the chat why. Decisions settle within
@@ -365,12 +434,20 @@ export const provideOutbound = (send: typeof outbound, sent: Set<string>, persis
  * Pushes one reply to the chat of its Thread; a message id already pushed succeeds silently, so an Outbox retry
  * after a lost ack never posts twice. A failed send throws, which keeps the reply queued for the next pass.
  */
+/** Guarantees the ticket reference reads 「工单编号 <id>」: relabels a trailing bare id, appends one when absent. */
+export function withTicketLabel(text: string, ticketId?: string): string {
+  const trimmed = (text ?? '').trimEnd()
+  if (!ticketId || trimmed.includes('工单编号')) return trimmed
+  if (trimmed.endsWith(ticketId)) return `${trimmed.slice(0, trimmed.length - ticketId.length).trimEnd()}\n工单编号 ${ticketId}`
+  return `${trimmed}\n\n工单编号 ${ticketId}`
+}
+
 export async function sendWecom(_host: unknown, message: OutboundMessage): Promise<'sent' | 'gone'> {
   const chatId = message.channel.address.chatid
   if (!chatId) throw new Error('Missing WeCom reply target')
   if (!outbound) throw new Error('The WeCom connection is offline')
   if (sentIds?.has(message.id)) return 'sent'
-  await outbound(chatId, message.text)
+  await outbound(chatId, withTicketLabel(message.text, message.ticketId))
   sentIds?.add(message.id)
   persistSent?.()
   return 'sent'
@@ -432,7 +509,7 @@ export const wecomKind: SourceKind<WecomConfig> = {
 
 /** One received message: topic selection, Trigger, history, and the optional one-shot acknowledgement. */
 /** Asks about the bot's own capabilities; short lines so a requirement mentioning a capability is not caught. */
-export const CAPABILITY_PATTERN = /(你|机器人|您).{0,3}(能|会)(干|做)(些?什[么嘛]|啥)|(怎么|如何)(用|使用)(你|机器人)|^(hi|hello|你好|您好|在吗|帮助|help)[！!~。?？]*$/i
+export const CAPABILITY_PATTERN = /(你|机器人|您).{0,3}(能|会)(干|做)(些?什[么嘛]|啥|嘛)|(怎么|如何)(用|使用)(你|机器人)|^(hi|hello|你好|您好|在吗|帮助|help)[！!~。?？]*$/i
 
 /** The built-in capability list, formatted for the WeCom Markdown reply rules. */
 export const CAPABILITY_REPLY = `我是数据需求助手，能接这些数据需求（直接把需求发我就行）：
@@ -451,6 +528,14 @@ export const CAPABILITY_REPLY = `我是数据需求助手，能接这些数据�
 
 export async function receiveWecom(ctx: SourceContext, config: WecomConfig, message: WecomMessage, now = new Date().toISOString()): Promise<string | undefined> {
   if (message.chatType === 'single' && !config.directMessages) return undefined
+  // 裸 /新需求 没有内容: 先占住新话题根, 秒回引导, 不送评估建空单。
+  if ([NEW_TOPIC_PREFIX, '新需求', '新需求：', '新需求:'].includes(message.text.trim())) {
+    const topicKey = KV_TOPIC(message.chatId)
+    ctx.state.set(topicKey, { root: message.msgId, at: now })
+    return '想开新需求，把内容一起发就好：例如「/新需求 给 rpt.xxx_da 表增加 xx 字段」。也可以现在直接把需求描述发出来。'
+  }
+  // Non-text messages carry nothing the checklist can use; say so instead of forwarding an empty requirement to Eval.
+  if (message.msgType !== 'text' && !message.text) return '没拿到这条消息里的图片或文件链接；请把文档/图片链接直接贴出来，或用文字描述需求。'
   const raw = message.text.trim()
   // A question about the bot's own capabilities needs no ticket and no eval: answer straight from the list.
   if (raw.length <= 40 && CAPABILITY_PATTERN.test(raw)) {
@@ -473,20 +558,21 @@ export async function receiveWecom(ctx: SourceContext, config: WecomConfig, mess
 }
 
 const CONNECT_FAILURES = 3
+/** How often the Source loop rereads its settings, while it waits and while a connection serves, in milliseconds. */
+const RECHECK_MS = 10_000
+/** What a running connection is bound to; a change to it means a new connection. */
+const boundTo = (config: WecomConfig): string => JSON.stringify([config.botId, config.secret, config.heartbeatSeconds])
 
-/** The WeCom loop: opens the long connection, serves callbacks into the Engine, and reports its health. */
-export async function runWecom(ctx: SourceContext, signal: AbortSignal): Promise<void> {
-  await ctx.ready
-  if (!ctx.configured()) { ctx.report(SOURCE, health('paused', 'setupPending')); return }
-  const config = ctx.config<WecomConfig>(SOURCE)
-  if (!config) { ctx.report(SOURCE, health('paused', 'sourceOff')); return }
-  if (!config.botId || !config.secret) { ctx.report(SOURCE, health('paused', 'wecomSecretUnset')); return }
+/** Serves one connection under `config` until it is stopped: by the plugin's shutdown, or by a settings change the reread finds. */
+async function runConnection(ctx: SourceContext, config: WecomConfig, signal: AbortSignal, options: { recheckMs: number; factory?: () => WecomSocket }): Promise<void> {
   const sent = new Set(ctx.state.get(KV_SENT) ?? [])
   const persist = (): void => { ctx.state.set(KV_SENT, [...sent].slice(-500)) }
   // Reconnect loops report through onState: three consecutive failures need a person; a fresh connect clears them.
   let failures = 0
-  const connection = new WecomConnection({ botId: config.botId, secret: config.secret, heartbeatSeconds: config.heartbeatSeconds },
-    message => receiveWecom(ctx, config, message),
+  // Each message is handled by the settings as they are then, so a change to the other fields needs no new connection.
+  const current = (): WecomConfig => ctx.config<WecomConfig>(SOURCE) ?? config
+  const connection = new WecomConnection({ botId: config.botId, secret: config.secret, heartbeatSeconds: config.heartbeatSeconds, factory: options.factory },
+    message => receiveWecom(ctx, current(), message),
     (state, detail) => {
       if (state === 'ready') { failures = 0; ctx.report(SOURCE, { state: 'ready', detail: 'connected', at: new Date().toISOString() }); return }
       failures += 1
@@ -494,8 +580,30 @@ export async function runWecom(ctx: SourceContext, signal: AbortSignal): Promise
     })
   provideOutbound((chatId, content) => connection.send(chatId, content), sent, persist)
   provideHistoryReader(thread => ctx.state.get(KV_THREAD(thread)) ?? [])
-  signal.addEventListener('abort', () => connection.stop(), { once: true })
-  await connection.run()
+  const stop = (): void => connection.stop()
+  // New credentials or keepalive interval, or a Source turned off: this connection no longer serves the settings.
+  const recheck = setInterval(() => { const latest = ctx.config<WecomConfig>(SOURCE); if (!latest || boundTo(latest) !== boundTo(config)) stop() }, options.recheckMs)
+  signal.addEventListener('abort', stop, { once: true })
+  if (signal.aborted) stop()
+  try { await connection.run() }
+  finally { clearInterval(recheck); signal.removeEventListener('abort', stop) }
+}
+
+/**
+ * The WeCom loop: opens the long connection, serves callbacks into the Engine, and reports its health.
+ * A Source that is off or has no credentials is waited for rather than left, so turning it back on or saving its
+ * credentials needs no application restart: the loop rereads its settings every `RECHECK_MS`.
+ */
+export async function runWecom(ctx: SourceContext, signal: AbortSignal, options: { recheckMs?: number; factory?: () => WecomSocket } = {}): Promise<void> {
+  await ctx.ready
+  if (!ctx.configured()) { ctx.report(SOURCE, health('paused', 'setupPending')); return }
+  while (!signal.aborted) {
+    const config = ctx.config<WecomConfig>(SOURCE)
+    if (!config) ctx.report(SOURCE, health('paused', 'sourceOff'))
+    else if (!config.botId || !config.secret) ctx.report(SOURCE, health('paused', 'wecomSecretUnset'))
+    else { await runConnection(ctx, config, signal, { recheckMs: options.recheckMs ?? RECHECK_MS, factory: options.factory }); continue }
+    await delay(options.recheckMs ?? RECHECK_MS, undefined, { signal }).catch(() => {})
+  }
 }
 
 export const name = 'dsh-superagent-wecom'

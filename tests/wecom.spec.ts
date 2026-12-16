@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { key, type Assessor, type Executor, type OutboundMessage, type Trigger } from '../src/core/index.ts'
-import { apply as applyWecom, historyOf, normalizeCallback, CAPABILITY_REPLY, noticeText, provideOutbound, receiveWecom, runWecom, sendWecom, stripNewTopic, topicOf, watchDecision, WecomConnection,
+import { apply as applyWecom, historyOf, normalizeCallback, CAPABILITY_REPLY, noticeText, provideOutbound, withTicketLabel, receiveWecom, runWecom, sendWecom, stripNewTopic, topicOf, watchDecision, WecomConnection,
   wecomKind, wecomTrigger, type WecomConfig, type WecomMessage } from '../src/sources/wecom.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { Store } from '../src/app/store.ts'
@@ -11,7 +11,7 @@ import { sourceContextOf, type SourceContextDeps } from '../src/app/source-conte
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AddressInfo } from 'node:net'
+import { createServer, type AddressInfo, type Socket } from 'node:net'
 import { WebSocketServer } from 'ws'
 import { Engine } from '../src/core/index.ts'
 
@@ -23,15 +23,23 @@ afterEach(() => { vi.restoreAllMocks() })
 class FakeSocket {
   readonly readyState = 1
   sent: unknown[] = []
+  /** Set when the connection dropped this socket, by a close or a terminate. */
+  closed = false
+  /** Stands in for the real client's `terminate`; a test decides what dropping records. */
+  terminate: (() => void) | null = null
   onopen: (() => void) | null = null
   onclose: (() => void) | null = null
   onmessage: ((event: { data: unknown }) => void) | null = null
   onerror: ((error: unknown) => void) | null = null
   send(data: string): void { this.sent.push(JSON.parse(data)) }
-  close(): void { this.onclose?.() }
+  close(): void { this.closed = true; this.onclose?.() }
+  /** The real client emits `close` once a terminated socket is gone. */
+  closedByTerminate(): void { this.closed = true; this.onclose?.() }
   receive(frame: unknown): void { this.onmessage?.({ data: JSON.stringify(frame) }) }
   /** The `req_id` of the last frame this socket sent. */
   lastReqId(): string { return (this.sent.at(-1) as { headers: { req_id: string } }).headers.req_id }
+  /** How many frames of one `cmd` this socket has sent. */
+  count(cmd: string): number { return this.sent.filter(sent => (sent as { cmd: string }).cmd === cmd).length }
 }
 
 const frame = (message: Partial<WecomMessage> & { msgId?: string }): unknown => ({ cmd: 'aibot_msg_callback', headers: { req_id: message.msgId ?? 'cb_1' },
@@ -263,5 +271,170 @@ describe('capability questions', () => {
     const passthrough = await receiveWecom(ctx, config, { reqId: 'r', msgId: 'm2', chatId: 'wr_team', userId: 'alice', chatType: 'group', msgType: 'text', text: '帮我看下这张表的字段能做什么聚合', at: '2026-12-16T00:01:00.000Z' })
     expect(passthrough).toBeUndefined()
     expect(receive).toHaveBeenCalledOnce()
+  })
+})
+
+describe('lifecycle', () => {
+  it('returns from run when stopped during the subscribe wait instead of hanging', async () => {
+    const socket = new FakeSocket()
+    const connection = new WecomConnection({ botId: 'aib_x', secret: 'pw', heartbeatSeconds: 28, factory: () => socket as never },
+      async () => {}, () => {})
+    const running = connection.run()
+    socket.onopen?.()
+    await vi.waitFor(() => expect(socket.sent.some(sent => (sent as { cmd: string }).cmd === 'aibot_subscribe')).toBe(true))
+    connection.stop()
+    await running
+  })
+  it('drops a half-open connection that answered a ping before and then went silent, and connects again', async () => {
+    // Heartbeats 100 ms apart: one unanswered heartbeat is tolerated, a second one drops the socket.
+    const first = new FakeSocket()
+    const second = new FakeSocket()
+    let cut = 0
+    let opened = 0
+    first.terminate = () => { cut += 1 }
+    const states: [string, string][] = []
+    const connection = new WecomConnection({ botId: 'aib_x', secret: 'pw', heartbeatSeconds: 0.1, factory: () => { opened += 1; return (opened === 1 ? first : second) as never } },
+      async () => {}, (state, detail) => { states.push([state, detail]) })
+    const running = connection.run()
+    first.onopen?.()
+    await vi.waitFor(() => expect(first.count('aibot_subscribe')).toBe(1))
+    first.receive({ cmd: 'aibot_subscribe', headers: { req_id: first.lastReqId() }, body: { errcode: 0 } })
+    await vi.waitFor(() => expect(states).toContainEqual(['ready', '']))
+    // The platform answers the first ping; one unanswered ping after it keeps the connection.
+    await vi.waitFor(() => expect(first.count('ping')).toBe(1))
+    first.receive({ cmd: 'pong', headers: { req_id: first.lastReqId() } })
+    await vi.waitFor(() => expect(first.count('ping')).toBe(2))
+    expect(cut).toBe(0)
+    // Then nothing arrives, as after sleep: the socket is dropped, which closes it, and a new one connects.
+    await vi.waitFor(() => expect(cut).toBe(1))
+    first.closedByTerminate()
+    await vi.waitFor(() => expect(opened).toBe(2), { timeout: 5000 })
+    second.onopen?.()
+    await vi.waitFor(() => expect(second.count('aibot_subscribe')).toBe(1))
+    connection.stop()
+    await running
+  })
+  it('keeps a connection whose platform never answers pings, since silence then says nothing', async () => {
+    const socket = new FakeSocket()
+    let cut = 0
+    socket.terminate = () => { cut += 1 }
+    const states: [string, string][] = []
+    const connection = new WecomConnection({ botId: 'aib_x', secret: 'pw', heartbeatSeconds: 0.1, factory: () => socket as never },
+      async () => {}, (state, detail) => { states.push([state, detail]) })
+    const running = connection.run()
+    socket.onopen?.()
+    await vi.waitFor(() => expect(socket.count('aibot_subscribe')).toBe(1))
+    socket.receive({ cmd: 'aibot_subscribe', headers: { req_id: socket.lastReqId() }, body: { errcode: 0 } })
+    await vi.waitFor(() => expect(states).toContainEqual(['ready', '']))
+    await vi.waitFor(() => expect(socket.count('ping')).toBeGreaterThanOrEqual(5))
+    expect(cut).toBe(0)
+    expect(socket.closed).toBe(false)
+    connection.stop()
+    await running
+  })
+  it('fails a handshake that never completes instead of waiting on it forever', async () => {
+    // A gateway that accepts the connection and never answers the upgrade.
+    let peer: Socket | undefined
+    const gate = createServer(socket => { peer = socket; socket.on('error', () => {}); socket.resume() })
+    await new Promise<void>(resolve => gate.listen(0, '127.0.0.1', resolve))
+    const states: [string, string][] = []
+    const { port } = gate.address() as AddressInfo
+    const connection = new WecomConnection({ botId: 'aib_x', secret: 'pw', heartbeatSeconds: 28, handshakeMs: 200, url: `ws://127.0.0.1:${port}` },
+      async () => {}, (state, detail) => { states.push([state, detail]) })
+    const running = connection.run()
+    await vi.waitFor(() => expect(states.at(-1)?.[0]).toBe('error'))
+    connection.stop()
+    await running
+    peer?.destroy()
+    await new Promise<void>(resolve => gate.close(() => resolve()))
+  })
+})
+
+describe('the Source loop', () => {
+  /** Lets a fresh socket through its handshake and acknowledges its subscribe, as the platform does. */
+  const answer = async (socket: FakeSocket) => {
+    socket.onopen?.()
+    await vi.waitFor(() => expect(socket.count('aibot_subscribe')).toBe(1))
+    socket.receive({ cmd: 'aibot_subscribe', headers: { req_id: socket.lastReqId() }, body: { errcode: 0 } })
+  }
+  /** Saves the WeCom Source with `change` applied to its switch and its configuration. */
+  const save = (store: Store, change: { enabled: boolean; config?: Partial<WecomConfig> }) => store.saveSettings(SettingsSchema.parse({
+    policy: { sources: { wecom: { allowed: [{ id: 'alice', name: 'Alice' }] } } }, eval: { mode: 'auto' },
+    sources: { wecom: { enabled: change.enabled, config: { ...config, ...change.config } } } }))
+  /** Starts the loop over `h` with a recorded fake socket in place of the platform. */
+  const start = (h: ReturnType<typeof host>) => {
+    const sockets: FakeSocket[] = []
+    const controller = new AbortController()
+    const running = runWecom(h.ctx, controller.signal, { recheckMs: 20, factory: () => { const socket = new FakeSocket(); sockets.push(socket); return socket as never } })
+    return { sockets, stop: async () => { controller.abort(); await running } }
+  }
+  it('connects again after the Source was turned off and back on, and after its credentials were cleared and saved', async () => {
+    const h = host()
+    const { sockets, stop } = start(h)
+    const next = async (index: number) => { await vi.waitFor(() => expect(sockets).toHaveLength(index + 1)); await answer(sockets[index]!) }
+    await next(0)
+    // Turned off: the connection closes, and none opens while the Source stays off.
+    save(h.store, { enabled: false })
+    await vi.waitFor(() => expect(sockets[0]!.closed).toBe(true))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(sockets).toHaveLength(1)
+    // Back on: a new connection subscribes, with no restart.
+    save(h.store, { enabled: true })
+    await next(1)
+    // Credentials cleared: the connection closes, and none opens until they are saved again.
+    save(h.store, { enabled: true, config: { secret: '' } })
+    await vi.waitFor(() => expect(sockets[1]!.closed).toBe(true))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(sockets).toHaveLength(2)
+    save(h.store, { enabled: true })
+    await next(2)
+    await stop()
+    expect(sockets[2]!.closed).toBe(true)
+  })
+  it('handles each message by the settings as they are then, so the other fields need no new connection', async () => {
+    const h = host()
+    const { sockets, stop } = start(h)
+    await vi.waitFor(() => expect(sockets).toHaveLength(1))
+    await answer(sockets[0]!)
+    const direct = (id: string) => ({ cmd: 'aibot_msg_callback', headers: { req_id: id },
+      body: { chattype: 'single', userid: 'bob', msgtype: 'text', msgid: id, timestamp: 1765400000, text: { content: '私聊需求' } } })
+    // Direct messages switched off: the next one is dropped, on the same connection.
+    save(h.store, { enabled: true, config: { directMessages: false } })
+    sockets[0]!.receive(direct('cb_1'))
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(h.receive).not.toHaveBeenCalled()
+    // Switched back on, with an acknowledgement added: the message is received and acknowledged by the new text.
+    save(h.store, { enabled: true, config: { ackReply: '收到' } })
+    sockets[0]!.receive(direct('cb_2'))
+    await vi.waitFor(() => expect(h.receive).toHaveBeenCalledOnce())
+    // The acknowledgement follows once the trigger is received.
+    await vi.waitFor(() => expect(sockets[0]!.sent.at(-1)).toMatchObject({ cmd: 'aibot_respond_msg', headers: { req_id: 'cb_2' }, body: { stream: { content: '收到' } } }))
+    expect(sockets).toHaveLength(1)
+    await stop()
+  })
+})
+
+describe('withTicketLabel', () => {
+  it('relabels a trailing bare id, appends the label when missing, and leaves labeled text alone', () => {
+    expect(withTicketLabel('结论。\n3dddd48c2463127b63f86103b19a2b43c', '3dddd48c2463127b63f86103b19a2b43c'))
+      .toBe('结论。\n工单编号 3dddd48c2463127b63f86103b19a2b43c')
+    expect(withTicketLabel('结论。', 'abc123')).toBe('结论。\n\n工单编号 abc123')
+    expect(withTicketLabel('结论。\n工单编号 abc123', 'abc123')).toBe('结论。\n工单编号 abc123')
+    expect(withTicketLabel('结论。', undefined)).toBe('结论。')
+  })
+})
+
+describe('bare /新需求', () => {
+  it('answers instantly with guidance, holds a new topic root, and submits nothing', async () => {
+    const { ctx, receive } = host()
+    const ack = await receiveWecom(ctx, config, { reqId: 'r', msgId: 'm1', chatId: 'wr_team', userId: 'alice', chatType: 'group', msgType: 'text', text: '/新需求', at: '2026-12-16T00:00:00.000Z' })
+    expect(receive).not.toHaveBeenCalled()
+    expect(ack).toContain('把内容一起发')
+    expect(ctx.state.get(('wecom-topic:wr_team') as never)).toMatchObject({ root: 'm1' })
+    const follow = await receiveWecom(ctx, config, { reqId: 'r', msgId: 'm2', chatId: 'wr_team', userId: 'alice', chatType: 'group', msgType: 'text', text: '给 rpt.xxx_da 加个字段', at: '2026-12-16T00:02:00.000Z' })
+    expect(receive).toHaveBeenCalledOnce()
+    expect((receive.mock.calls[0]![0] as Trigger).meta.root).toBe('m1')
+    expect((receive.mock.calls[0]![0] as Trigger).text).toBe('给 rpt.xxx_da 加个字段')
+    expect(follow).toBeUndefined()
   })
 })
