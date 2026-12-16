@@ -4,7 +4,7 @@
 
 > Run [dsh-superagent](https://github.com/deepseek-ai/dsh-superagent-prototype) on [DeepSeek Harness](https://www.deepseek.com/en/harness/) with **zero external dependencies**: a Source plugin built on a local file inbox. Drop in a JSON message and the Super-agent evaluates it, files a ticket, dispatches a Worker, and writes the result back into your folder.
 
-This project is an **extended distribution** of dsh-superagent (the Super-agent research prototype from the DeepSeek Harness team): it adds an `inbox` Source plugin (`./inbox-watch`) on top of the official bundle; all other code is kept as upstream, MIT licensed, credits at the bottom.
+This project is an **extended distribution** of dsh-superagent (the Super-agent research prototype from the DeepSeek Harness team): it adds an `inbox` Source plugin (`./inbox-watch`) and a WeCom intelligent-robot Source (`./wecom-watch`) on top of the official bundle; all other code is kept as upstream, MIT licensed, credits at the bottom.
 
 ---
 
@@ -130,13 +130,32 @@ Drop m-015 into the inbox → Trigger consumed (moved to done/) → Eval accepts
 
 Also verified along the way: same-thread follow-ups are deduplicated by Eval as "already covered by the ticket"; explicit stop instructions retract authorization via Eval; pure small talk is quietly dropped by the two-stage filter (filtered audit visible in the panel).
 
-**Version requirement (important)**: the `@deepseek-ai/dsh-*` tool packages the bundle depends on must match the runtime DSH version — the loader disables mismatched preset plugin lines (symptom: Worker sessions have no bash/fs/gh tools). This repo pins everything to `0.2.1-rc.3` and puts them in `dependencies`; adjust in lockstep if you run a different DSH version.
+**Version requirement (important)**: the `@deepseek-ai/dsh-*` tool packages the bundle depends on must match the runtime DSH version — the loader disables mismatched preset plugin lines (symptom: Worker sessions have no bash/fs/gh tools, and the panel may report a missing `modelCatalog` method). This repo currently pins `0.2.2-rc.1`; when paired with an older DSH runtime (e.g. 0.2.1-rc.3), either upgrade the runtime or lower the dependencies in lockstep.
 
-## 6. ZCode adapter (adapters/zcode-plugin)
+## 6. WeCom entry (WeCom intelligent-robot Source)
+
+`./wecom-watch`: turns the WeCom intelligent robot (API mode · WebSocket long connection) into an event source — direct chats and group @-mentions enter Trigger → Eval → Ticket → Worker, and replies are pushed back to the chat via `aibot_send_msg`. No public domain/IP required.
+
+**Setup**
+
+1. In the WeCom admin console create an intelligent robot, choose **API mode**, set **availability to multi-user** (single-user robots receive no group callbacks), and note the **Bot ID** and **Secret**
+2. Enable the plugin: set `dsh-superagent-wecom` to `disabled: false` in the patch and restart Harness
+3. In the panel **Sources → WeCom bot** fill in the Bot ID / Secret (hot-reloads within 10 s, no restart needed); under **Eval → WeCom bot → senders who may originate work** add the WeCom userid allow-list
+4. Add the robot to a group or chat it directly; the first message shows up on the panel's trigger page
+
+**Behavior**
+
+- Consecutive messages within 30 minutes in one chat join the same topic (one ticket); follow-ups go straight to the Worker; send `/新需求` to start a new one
+- Requirement classification and the information checklist follow `skills/dsh-superagent-wecom/SKILL.md`: classify → ask until complete → 【requirement summary】 → **dispatch only after explicit business confirmation**; similar requests are re-confirmed, never silently reused
+- Ignored requests get the assessment reason pushed back to the chat (watch window 150 s, covering the LLM assessment budget); "what can you do" answers the capability list instantly
+- Image/file messages have their links extracted into the conversation, and images download as model-visible attachments (the model must support vision); `doc.weixin.qq.com` document links are read by the Worker via the official `@wecom/cli`, Feishu links via lark-cli
+- Replies are WeCom Markdown (numbered lines, bold key points, last line 「工单编号 <id>」); the Feishu 100-word cap does not apply
+
+## 7. ZCode adapter (adapters/zcode-plugin)
 
 A port of the same architecture to ZCode (implemented as skills + slash commands: Router = main session, Worker = background subagents, subscription passthrough = SendMessage, Watchdog = inspection commands). It doesn't depend on this bundle; installation is in [adapters/zcode-plugin/README.md](adapters/zcode-plugin/README.md). Both implementations use identical domain terms (Trigger/Thread/Ticket/Mandate/Watchdog) and can serve as reference samples of a "harness-agnostic Super-agent architecture".
 
-## 7. Credits
+## 8. Credits
 
 - The architecture and domain model come from the DeepSeek Harness team's article and practice: **《Super-agent 设计探索：迈向更自主的 Agent 系统》** (WeChat official account "DeepSeek Harness 团队", 2026-10-31) and the official prototype [deepseek-ai/dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype) (MIT). The vast majority of the code in this repo is theirs — this project's delta is `src/sources/inbox.ts`, `tests/inbox.spec.ts`, the bundle wiring and this documentation.
 - Following the prototype's philosophy: **take as little human attention as possible, deliver as much value as possible.** The inbox Source by default only listens to configured conversations, only lets allowlisted people start work, and only writes `out/` when a human action is needed or a result is deliverable.
