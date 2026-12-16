@@ -16,6 +16,10 @@
     - id: dsh-superagent-inbox
       name: dsh-superagent-inbox/inbox-watch
       disabled: true
+    # Optional WeCom (企业微信智能机器人) Source; needs the Bot ID and Secret from the admin console after enabling.
+    - id: dsh-superagent-wecom
+      name: dsh-superagent-inbox/wecom-watch
+      disabled: true
     # The agent preset of every Executor Session (WORKER_PRESET in src/app/sessions.ts); the main Session has its own, below.
     # It is DSH's `standard` preset with only what a worker needs, and a shell whose foreground command moves to a background job
     # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left

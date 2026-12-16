@@ -14,7 +14,9 @@ export const HEALTH_TEXT = {
   feishuCliUnset: 'The Source is on, and its bot lark-cli is not set',
   inboxRootUnset: 'The Source is on, and its inbox root is not set',
   feishuBotMissing: 'Waiting for the Feishu bot',
+  wecomSecretUnset: 'The Source is on, and its Bot ID or Secret is not set',
   pollFailures: '{count} consecutive failed polls; last: {error}',
+  wecomConnectFailures: '{count} consecutive failed connections; last: {error}',
 } as const
 export type HealthCode = keyof typeof HEALTH_TEXT
 export type Health = { state: 'starting' | 'ready' | 'paused' | 'error'; detail: string; at?: string; code?: HealthCode; values?: Record<string, string> }

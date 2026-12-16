@@ -28,7 +28,7 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 
 it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
   const rows = await patched()
-  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-inbox',
+  expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-inbox', 'dsh-superagent-wecom',
     'dsh-superagent-worker-preset', 'dsh-superagent-router-preset'])
   // The patch still defines the worker preset rows for hosts that resolve them; WORKER_PRESET itself is 'standard'.
   const preset = presetOf(rows, 'dsh-superagent-worker')

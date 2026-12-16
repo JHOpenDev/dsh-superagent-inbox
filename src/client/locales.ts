@@ -460,6 +460,7 @@ const TEXT = {
   'promptPart.runtime/policy/none': ['策略（没有启用的规则时）', 'Policy (when no rule is enabled)'],
   'promptPart.skill/feishu': ['飞书技能', 'Feishu skill'],
   'promptPart.skill/github': ['GitHub 技能', 'GitHub skill'],
+  'promptPart.skill/wecom': ['企微技能', 'WeCom skill'],
   'promptPart.runtime/environment': ['执行环境', 'Execution environment'],
   promptViewEdit: ['编辑', 'Edit'],
   promptViewFull: ['完整提示词', 'Full prompt'],
@@ -746,7 +747,9 @@ const TEXT = {
   'healthCode.feishuCliUnset': ['来源已打开，还没有设置机器人的 lark-cli', HEALTH_TEXT.feishuCliUnset],
   'healthCode.feishuBotMissing': ['等待飞书机器人', HEALTH_TEXT.feishuBotMissing],
   'healthCode.inboxRootUnset': ['来源已开启，但还没有设置收件箱根目录', HEALTH_TEXT.inboxRootUnset],
+  'healthCode.wecomSecretUnset': ['来源已开启，但还没有设置机器人的 Bot ID 或 Secret', HEALTH_TEXT.wecomSecretUnset],
   'healthCode.pollFailures': ['连续 {count} 次轮询失败，最近一次：{error}', HEALTH_TEXT.pollFailures],
+  'healthCode.wecomConnectFailures': ['连续 {count} 次连接失败，最近一次：{error}', HEALTH_TEXT.wecomConnectFailures],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>

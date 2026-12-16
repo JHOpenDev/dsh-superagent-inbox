@@ -1,6 +1,6 @@
 /** Plugin configuration and startup verification for repository access and agent CLI identities. */
 import { LIMITS } from './limits.ts'
-import { accessSync, constants, statSync } from 'node:fs'
+import { accessSync, constants, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import type { Volatile } from '@deepseek-ai/cordis'
 import s from '@deepseek-ai/schemastery'
@@ -83,6 +83,28 @@ function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
   const result = schema.safeParse(value)
   return result.success ? result.data : undefined
 }
+/**
+ * Inbox / WeCom-only deployments: no GitHub Source repository is configured.
+ * Still installs worker shims so orchestration can start; `gh` is a local stub unless a real CLI is on PATH.
+ */
+export function resolveInboxDeployment(machine: Machine, path = process.env.PATH ?? ''): Deployment {
+  const { stateDir } = machine
+  let cli: string
+  try {
+    cli = executable('gh', path, workerBin(stateDir))
+  } catch {
+    mkdirSync(stateDir, { recursive: true })
+    const stub = join(stateDir, 'inbox-gh-stub')
+    writeFileSync(stub, '#!/bin/sh\necho "gh unavailable in inbox-only mode" >&2\nexit 1\n', { mode: 0o755 })
+    cli = stub
+  }
+  return {
+    ...machine,
+    repository: 'local/inbox',
+    github: { cli, login: 'local-inbox', noreply: 'local-inbox@users.noreply.github.com' },
+  }
+}
+
 /** Verify the agent's GitHub CLI identity and push access to the configured repository. */
 export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
   const { stateDir } = machine

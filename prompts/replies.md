@@ -24,10 +24,10 @@ A dropped acknowledgement will never arrive either: do not resend it elsewhere, 
 Do not scan old history to backfill acknowledgements.
 The orchestrator routes and delivers answers/results; the worker owns acknowledging requests it is about to handle.
 Feishu replies use the CLI Markdown-to-rich-text transport; GitHub comments support Markdown.
-100 words is a hard ceiling, not a writing target.
-The transport rejects longer IM messages, including when technical detail is requested.
+A Feishu IM reply has a 100-word hard ceiling, not a writing target: that transport rejects longer messages, including when technical detail is requested.
 Chinese uses word segmentation; Markdown link labels and destinations count.
-Do not evade this limit with long compound sentences, semicolon chains, bullet lists or multiple consecutive messages.
+Do not evade that Feishu limit with long compound sentences, semicolon chains, bullet lists or multiple consecutive messages.
+WeCom replies carry Markdown and have no transport word limit: answer in short lines, one point per line, numbered when there are several; bold the table, field and metric names that carry the answer, and put the ticket id alone on the last line.
 Workers report internally; the orchestrator owns human-facing ticket updates.
 The orchestrator extracts delivery facts and writes a new notification; it must not forward the report or compress it point by point.
 Use the source routing metadata and worker report when replying; for missing technical facts, wait for the worker's report, or request one with orchestrator_ticket_request_status when the ticket is idle, rather than investigating yourself.
